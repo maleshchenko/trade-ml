@@ -185,23 +185,54 @@ def create_labels(df, horizon=10, target=0.005, stop=0.003):
     """Create labels based on future price movements.
     
     Labels are assigned as: 1 (long signal), -1 (short signal), 0 (neutral).
-    A signal is generated if target profit can be reached before stop loss.
+    A signal is generated only if the target profit is reached BEFORE the stop
+    loss within the next `horizon` bars. The future bars are walked in order;
+    if the target and stop are both touched inside the same bar, the stop is
+    assumed to have been hit first (conservative). The last `horizon` rows
+    have an incomplete lookahead window and are dropped.
     """
     df = df.copy()
-    # Look ahead to see price movement
-    future_high = df["high"].rolling(horizon).max().shift(-horizon)
-    future_low = df["low"].rolling(horizon).min().shift(-horizon)
-    entry_price = df["close"]
+    n = len(df)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    entry = df["close"].to_numpy(dtype=float)
 
-    # Calculate potential upside and downside moves
-    up_move = (future_high - entry_price) / entry_price
-    down_move = (entry_price - future_low) / entry_price
+    # Outcome per entry: 0 = undecided, 1 = target hit first, -1 = stop hit first
+    long_state = np.zeros(n, dtype=int)
+    short_state = np.zeros(n, dtype=int)
 
-    # Assign labels: buy if upside > target and downside < stop, vice versa for short
+    for k in range(1, horizon + 1):
+        # Bar i + k aligned to row i (NaN where it does not exist)
+        future_high = np.full(n, np.nan)
+        future_low = np.full(n, np.nan)
+        future_high[: n - k] = highs[k:]
+        future_low[: n - k] = lows[k:]
+
+        with np.errstate(invalid="ignore"):
+            up_move = (future_high - entry) / entry
+            down_move = (entry - future_low) / entry
+            # Long: profit on the way up, loss on the way down
+            long_target = up_move > target
+            long_stop = down_move >= stop
+            # Short: profit on the way down, loss on the way up
+            short_target = down_move > target
+            short_stop = up_move >= stop
+
+        undecided = long_state == 0
+        long_state[undecided & long_stop] = -1
+        long_state[undecided & ~long_stop & long_target] = 1
+
+        undecided = short_state == 0
+        short_state[undecided & short_stop] = -1
+        short_state[undecided & ~short_stop & short_target] = 1
+
     df["label"] = 0
-    df.loc[(up_move > target) & (down_move < stop), "label"] = 1
-    df.loc[(down_move > target) & (up_move < stop), "label"] = -1
+    df.loc[long_state == 1, "label"] = 1
+    # If both sides resolved as a win (very large bars), keep neutral
+    df.loc[(short_state == 1) & (long_state != 1), "label"] = -1
 
+    # Drop rows whose lookahead window is incomplete
+    df = df.iloc[: max(n - horizon, 0)]
     df = df.dropna().reset_index(drop=True)
     return df
 
@@ -241,23 +272,28 @@ class LSTMModel(nn.Module):
     
     Architecture:
     - LSTM layer: processes sequences of technical features
-    - Fully connected layer: maps LSTM output to 3 classes
-    - Softmax: outputs probability distribution over classes
+    - Fully connected layer: maps LSTM output to 3 class logits
+
+    forward() returns raw logits, which is what nn.CrossEntropyLoss expects
+    (it applies log-softmax internally). Use predict_proba() at inference
+    time to get a probability distribution over classes.
     """
     def __init__(self, input_size=len(FEATURE_COLS), hidden_size=64):
         super().__init__()
         self.lstm = nn.LSTM(input_size, hidden_size, batch_first=True)
         self.fc = nn.Linear(hidden_size, 3)  # 3 classes: neutral, long, short
-        self.softmax = nn.Softmax(dim=1)
 
     def forward(self, x):
         # LSTM processes the entire sequence
         out, _ = self.lstm(x)
         # Use only the last output of the sequence
         out = out[:, -1, :]
-        # Fully connected layer to predict class probabilities
-        out = self.fc(out)
-        return self.softmax(out)
+        # Fully connected layer produces raw class logits
+        return self.fc(out)
+
+    def predict_proba(self, x):
+        """Return softmax probabilities (neutral, long, short) for inference."""
+        return torch.softmax(self.forward(x), dim=1)
 
 # =====================
 # TRAIN
@@ -311,7 +347,7 @@ def predict_dataset(model, df):
         # Make predictions for each position in the dataset
         for i in range(SEQ_LEN, len(df)):
             x = torch.tensor(features[i - SEQ_LEN : i], dtype=torch.float32).unsqueeze(0)
-            probs = model(x)[0].detach().numpy()
+            probs = model.predict_proba(x)[0].detach().numpy()
             # Take the class with highest probability
             predictions.append(int(np.argmax(probs)))
 
