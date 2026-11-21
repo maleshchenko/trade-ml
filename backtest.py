@@ -23,6 +23,12 @@ from trade_model import (
     load_checkpoint,
     backtest,
     SEQ_LEN,
+    DEFAULT_LEVERAGE,
+    DEFAULT_FUNDING_RATE,
+    DEFAULT_FUNDING_INTERVAL_HOURS,
+    DEFAULT_MAINTENANCE_MARGIN_RATE,
+    DEFAULT_LIQUIDATION_FEE_RATE,
+    FEE,
 )
 
 
@@ -58,7 +64,16 @@ def filter_date_range(df, start_date=None, end_date=None):
     return filtered.reset_index(drop=True)
 
 
-def main(start_date=None, end_date=None):
+def main(
+    start_date=None,
+    end_date=None,
+    leverage=DEFAULT_LEVERAGE,
+    fee_rate=FEE,
+    funding_rate=DEFAULT_FUNDING_RATE,
+    funding_interval_hours=DEFAULT_FUNDING_INTERVAL_HOURS,
+    maintenance_margin_rate=DEFAULT_MAINTENANCE_MARGIN_RATE,
+    liquidation_fee_rate=DEFAULT_LIQUIDATION_FEE_RATE,
+):
     """Run backtest on test set."""
     logger = logging.getLogger(__name__)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -100,12 +115,53 @@ def main(start_date=None, end_date=None):
 
     # Run backtest on test set
     logger.info("Backtesting loaded model on test data...")
-    backtest(model, test_df)
+    backtest(
+        model,
+        test_df,
+        leverage=leverage,
+        fee_rate=fee_rate,
+        funding_rate=funding_rate,
+        funding_interval_hours=funding_interval_hours,
+        maintenance_margin_rate=maintenance_margin_rate,
+        liquidation_fee_rate=liquidation_fee_rate,
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Backtest the trading model.")
     parser.add_argument("--start-date", help="Inclusive start date (YYYY-MM-DD or timestamp).")
     parser.add_argument("--end-date", help="Inclusive end date (YYYY-MM-DD or timestamp).")
+    parser.add_argument("--leverage", type=float, default=DEFAULT_LEVERAGE)
+    parser.add_argument("--fee-rate", type=float, default=FEE, help="Fee per side.")
+    parser.add_argument(
+        "--funding-rate",
+        type=float,
+        default=DEFAULT_FUNDING_RATE,
+        help="Signed funding rate charged at each funding interval.",
+    )
+    parser.add_argument(
+        "--funding-interval-hours",
+        type=float,
+        default=DEFAULT_FUNDING_INTERVAL_HOURS,
+    )
+    parser.add_argument(
+        "--maintenance-margin-rate",
+        type=float,
+        default=DEFAULT_MAINTENANCE_MARGIN_RATE,
+    )
+    parser.add_argument(
+        "--liquidation-fee-rate",
+        type=float,
+        default=DEFAULT_LIQUIDATION_FEE_RATE,
+    )
     args = parser.parse_args()
-    main(start_date=args.start_date, end_date=args.end_date)
+    main(
+        start_date=args.start_date,
+        end_date=args.end_date,
+        leverage=args.leverage,
+        fee_rate=args.fee_rate,
+        funding_rate=args.funding_rate,
+        funding_interval_hours=args.funding_interval_hours,
+        maintenance_margin_rate=args.maintenance_margin_rate,
+        liquidation_fee_rate=args.liquidation_fee_rate,
+    )

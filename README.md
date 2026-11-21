@@ -123,7 +123,7 @@ LR = 0.001                # Learning rate
 THRESHOLD = 0.65          # Probability threshold for trading signals
 TAKE_PROFIT = 0.01        # 1% take profit target
 STOP_LOSS = 0.005         # 0.5% stop loss
-FEE = 0.0004              # Trading fee per trade
+FEE = 0.0004              # Trading fee per side
 ```
 
 ## Usage
@@ -149,8 +149,22 @@ Displays precision, recall, F1-score, and confusion matrix on the test set.
 ### 4. Backtest Strategy
 ```bash
 python backtest.py
+# Override the perpetual-futures assumptions
+python backtest.py --leverage 40 --fee-rate 0.0004 --funding-rate 0.0001
 ```
-Simulates trading on historical data with configured take profit and stop loss.
+Simulates isolated-margin perpetual trades. Defaults are 40x leverage, 0.04%
+taker fees per side, a signed 0.01% funding rate every 8 hours, 0.5%
+maintenance margin, and a 0.5% liquidation fee. Positive funding is paid by
+longs and received by shorts. Leverage, fees, funding rate/interval, maintenance
+margin, and liquidation fee can be overridden with command-line options.
+
+The simulator sizes each position to `account balance × leverage`, charges
+entry and exit fees, applies funding at scheduled interval boundaries, and
+checks candle highs/lows for stop loss, take profit, and liquidation. When
+multiple exits could occur within one candle, it assumes the adverse outcome
+occurred first. Funding uses the candle close at the first bar crossing each
+funding boundary; use venue-specific funding history and fee tiers for closer
+estimates. These defaults are illustrative, not exchange-specific.
 
 ### 5. Generate Live Signals
 ```bash
@@ -197,7 +211,7 @@ Model Training → Evaluate → Backtest → Live Trading
 - The model uses class weighting to handle imbalanced label distribution
 - Features are normalized using training set statistics
 - Live signals use the same normalization parameters computed during training
-- Backtesting assumes fixed fee structure and no slippage
+- Backtesting uses configurable perpetual-futures assumptions and does not model slippage
 - Real trading performance may differ from backtest results
 
 ## Example Output: 

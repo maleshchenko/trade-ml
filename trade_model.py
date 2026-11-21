@@ -36,11 +36,18 @@ LR = 0.001
 # Probability threshold for entering trades
 THRESHOLD = 0.8
 # Take profit percentage
-TAKE_PROFIT = 0.015
-# Stop loss percentage
-STOP_LOSS = 0.1
-# Trading fee per trade
+TAKE_PROFIT = 0.095 # 0.015
+# Stop loss percentage (0.005 = 0.5% adverse price move)
+STOP_LOSS = 0.1 # 0.005
+# Trading fee per side
 FEE = 0.0004
+# Perpetual futures backtest assumptions
+DEFAULT_LEVERAGE = 5.0
+DEFAULT_FUNDING_RATE = 0.0001
+DEFAULT_FUNDING_INTERVAL_HOURS = 8.0
+DEFAULT_MAINTENANCE_MARGIN_RATE = 0.005
+DEFAULT_LIQUIDATION_FEE_RATE = 0.005
+INITIAL_BALANCE = 1000.0
 
 # Live signal configuration
 BASE_URL = "https://api.binance.com/api/v3/klines"
@@ -342,60 +349,184 @@ def classification_report(y_true, y_pred):
 # =====================
 # Functions for historical performance evaluation
 
-def backtest(model, df):
-    """Run backtest on historical data and calculate returns.
-    
-    Simulates trading using model signals with configured take profit and stop loss.
-    """
+def backtest(
+    model,
+    df,
+    leverage=DEFAULT_LEVERAGE,
+    fee_rate=FEE,
+    funding_rate=DEFAULT_FUNDING_RATE,
+    funding_interval_hours=DEFAULT_FUNDING_INTERVAL_HOURS,
+    maintenance_margin_rate=DEFAULT_MAINTENANCE_MARGIN_RATE,
+    liquidation_fee_rate=DEFAULT_LIQUIDATION_FEE_RATE,
+    initial_balance=INITIAL_BALANCE,
+):
+    """Simulate isolated-margin perpetual trades with fees, funding, and liquidation."""
+    numeric_settings = (
+        leverage,
+        fee_rate,
+        funding_rate,
+        funding_interval_hours,
+        maintenance_margin_rate,
+        liquidation_fee_rate,
+        initial_balance,
+    )
+    if not all(np.isfinite(value) for value in numeric_settings):
+        raise ValueError("backtest settings must be finite")
+    if leverage <= 0:
+        raise ValueError("leverage must be positive")
+    if fee_rate < 0 or liquidation_fee_rate < 0:
+        raise ValueError("fee rates must be non-negative")
+    if leverage * fee_rate >= 1:
+        raise ValueError("entry fee at the selected leverage must be below initial margin")
+    if funding_interval_hours <= 0:
+        raise ValueError("funding_interval_hours must be positive")
+    if not 0 <= maintenance_margin_rate < 1:
+        raise ValueError("maintenance_margin_rate must be in [0, 1)")
+    if initial_balance <= 0:
+        raise ValueError("initial_balance must be positive")
+
+    required_columns = {"timestamp", "open", "high", "low", "close", *FEATURE_COLS}
+    missing_columns = required_columns.difference(df.columns)
+    if missing_columns:
+        raise ValueError(f"backtest data missing columns: {sorted(missing_columns)}")
+    if len(df) <= SEQ_LEN:
+        raise ValueError(f"backtest data must contain more than {SEQ_LEN} rows")
+
     model.eval()
-    features = df[FEATURE_COLS].values
-    prices = df["close"].values
-    balance = 1000  # Starting balance
-    position = 0  # 0=flat, 1=long, -1=short
-    entry_price = 0
-    trades = []  # Track PnL of each closed trade
+    features = df[FEATURE_COLS].to_numpy(dtype=np.float32)
+    opens = df["open"].to_numpy(dtype=float)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    if not all(np.isfinite(values).all() for values in (opens, highs, lows, closes)):
+        raise ValueError("backtest OHLC prices must be finite")
+    if any((values <= 0).any() for values in (opens, highs, lows, closes)):
+        raise ValueError("backtest OHLC prices must be positive")
+    if (highs < np.maximum.reduce((opens, lows, closes))).any():
+        raise ValueError("backtest high prices must be at least open, low, and close")
+    if (lows > np.minimum.reduce((opens, highs, closes))).any():
+        raise ValueError("backtest low prices must be at most open, high, and close")
+    if not np.isfinite(features).all():
+        raise ValueError("backtest features must be finite")
 
-    # Iterate through each bar in the dataset
-    for i in range(SEQ_LEN, len(df)):
-        x = torch.tensor(features[i - SEQ_LEN : i], dtype=torch.float32).unsqueeze(0)
-        probs = model(x)[0].detach().numpy()
-        long_prob = probs[1]
-        short_prob = probs[2]
-        price = prices[i]
+    timestamps = df["timestamp"]
+    if pd.api.types.is_numeric_dtype(timestamps):
+        timestamp_seconds = pd.to_numeric(timestamps, errors="coerce").to_numpy(dtype=float)
+        if not np.isfinite(timestamp_seconds).all():
+            raise ValueError("backtest timestamps must be valid")
+        if np.max(np.abs(timestamp_seconds)) > 1e11:
+            timestamp_seconds /= 1000.0
+    else:
+        parsed_timestamps = pd.to_datetime(timestamps, utc=True, errors="coerce")
+        if parsed_timestamps.isna().any():
+            raise ValueError("backtest timestamps must be valid")
+        timestamp_seconds = parsed_timestamps.astype("int64").to_numpy(dtype=float) / 1e9
+    if (np.diff(timestamp_seconds) <= 0).any():
+        raise ValueError("backtest timestamps must be strictly increasing")
 
-        # Enter new position if not already in a trade
-        if position == 0:
-            if long_prob > THRESHOLD and long_prob > short_prob:
-                position = 1
-                entry_price = price * (1 + FEE)  # Include entry fee
-            elif short_prob > THRESHOLD and short_prob > long_prob:
-                position = -1
-                entry_price = price * (1 - FEE)
+    balance = float(initial_balance)
+    side = 0
+    quantity = 0.0
+    entry_price = 0.0
+    position_start_balance = 0.0
+    next_funding_time = 0.0
+    trades = []
+    liquidations = 0
+    funding_interval_seconds = funding_interval_hours * 3600.0
+
+    def finish_trade(exit_price, reason):
+        nonlocal balance, side, quantity, entry_price, position_start_balance
+        nonlocal liquidations
+        if reason == "liquidation":
+            equity_at_liquidation = balance + side * quantity * (
+                exit_price - entry_price
+            )
+            liquidation_fee = quantity * exit_price * liquidation_fee_rate
+            balance = max(0.0, equity_at_liquidation - liquidation_fee)
+            liquidations += 1
         else:
-            # Exit position if take profit or stop loss is triggered
-            if position == 1:
-                change = (price - entry_price) / entry_price
-                if change >= TAKE_PROFIT or change <= -STOP_LOSS:
-                    exit_price = price * (1 - FEE)  # Include exit fee
-                    pnl = (exit_price - entry_price) / entry_price
-                    balance *= (1 + pnl)
-                    trades.append(pnl)
-                    position = 0
-            else:  # Short position
-                change = (entry_price - price) / entry_price
-                if change >= TAKE_PROFIT or change <= -STOP_LOSS:
-                    exit_price = price * (1 + FEE)
-                    pnl = (entry_price - exit_price) / entry_price
-                    balance *= (1 + pnl)
-                    trades.append(pnl)
-                    position = 0
+            gross_pnl = side * quantity * (exit_price - entry_price)
+            exit_fee = quantity * exit_price * fee_rate
+            balance += gross_pnl - exit_fee
+        trades.append((balance - position_start_balance) / position_start_balance)
+        side = 0
+        quantity = 0.0
+        entry_price = 0.0
+        position_start_balance = 0.0
 
-    # Print backtest results
-    logger.info(f"Final balance: {balance:.2f}")
-    logger.info(f"Trades: {len(trades)}")
+    for i in range(SEQ_LEN, len(df)):
+        was_flat = side == 0
+        if not was_flat:
+            while next_funding_time <= timestamp_seconds[i]:
+                funding_payment = (
+                    side * quantity * closes[i] * funding_rate
+                )
+                balance -= funding_payment
+                next_funding_time += funding_interval_seconds
+
+            if side == 1:
+                liquidation_price = (
+                    quantity * entry_price - balance
+                ) / (quantity * (1 - maintenance_margin_rate))
+                stop_price = entry_price * (1 - STOP_LOSS)
+                target_price = entry_price * (1 + TAKE_PROFIT)
+                if liquidation_price > 0 and lows[i] <= liquidation_price:
+                    finish_trade(min(opens[i], liquidation_price), "liquidation")
+                elif lows[i] <= stop_price:
+                    finish_trade(min(opens[i], stop_price), "stop_loss")
+                elif highs[i] >= target_price:
+                    finish_trade(max(opens[i], target_price), "take_profit")
+            else:
+                liquidation_price = (
+                    balance + quantity * entry_price
+                ) / (quantity * (1 + maintenance_margin_rate))
+                stop_price = entry_price * (1 + STOP_LOSS)
+                target_price = entry_price * (1 - TAKE_PROFIT)
+                if highs[i] >= liquidation_price:
+                    finish_trade(max(opens[i], liquidation_price), "liquidation")
+                elif highs[i] >= stop_price:
+                    finish_trade(max(opens[i], stop_price), "stop_loss")
+                elif lows[i] <= target_price:
+                    finish_trade(min(opens[i], target_price), "take_profit")
+
+        if was_flat and side == 0 and i < len(df) - 1 and balance > 0:
+            x = torch.tensor(
+                features[i - SEQ_LEN : i], dtype=torch.float32
+            ).unsqueeze(0)
+            with torch.no_grad():
+                probs = model.predict_proba(x)[0].detach().cpu().numpy()
+            long_prob, short_prob = probs[1], probs[2]
+            if long_prob > THRESHOLD and long_prob > short_prob:
+                side = 1
+            elif short_prob > THRESHOLD and short_prob > long_prob:
+                side = -1
+            if side:
+                entry_price = closes[i]
+                position_start_balance = balance
+                quantity = balance * leverage / entry_price
+                balance -= quantity * entry_price * fee_rate
+                next_funding_time = (
+                    np.floor(timestamp_seconds[i] / funding_interval_seconds) + 1
+                ) * funding_interval_seconds
+
+    if side:
+        finish_trade(closes[-1], "close")
+
+    result = {
+        "final_balance": balance,
+        "total_return": balance / initial_balance - 1,
+        "trades": len(trades),
+        "average_trade_return": float(np.mean(trades)) if trades else 0.0,
+        "win_rate": float(np.mean(np.asarray(trades) > 0)) if trades else 0.0,
+        "liquidations": liquidations,
+    }
+    logger.info("Final balance: %.2f", result["final_balance"])
+    logger.info("Total return: %.2f%%", result["total_return"] * 100)
+    logger.info("Trades: %d (liquidations: %d)", result["trades"], liquidations)
     if trades:
-        logger.info(f"Avg trade: {np.mean(trades):.4f}")
-        logger.info(f"Win rate: {np.mean([t > 0 for t in trades]):.2f}")
+        logger.info("Avg trade return: %.2f%%", result["average_trade_return"] * 100)
+        logger.info("Win rate: %.2f", result["win_rate"])
+    return result
 
 # =====================
 # LIVE SIGNALS
@@ -499,7 +630,9 @@ def stream_live_signals(
                 live_df[FEATURE_COLS].iloc[-SEQ_LEN:].values,
                 dtype=torch.float32,
             ).unsqueeze(0)
-            probs = model(x)[0].detach().numpy()
+            model.eval()
+            with torch.no_grad():
+                probs = model.predict_proba(x)[0].numpy()
             signal = decode_signal(probs)
             if sound_enabled and previous_signal is not None and signal != previous_signal:
                 play_signal_change_sound(signal)
