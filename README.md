@@ -34,8 +34,9 @@ trade-ml/
 ├── live.py             # Stream live trading signals
 ├── Dockerfile          # Container image
 ├── docker-compose.yml  # Compose service (bind-mounts this directory)
-├── data.csv            # Historical market data (OHLCV)
-└── model.pt            # Trained model checkpoint
+└── data/
+    ├── data.csv        # Historical market data (OHLCV)
+    └── model.pt        # Trained model checkpoint
 ```
 
 ## Installation
@@ -56,7 +57,7 @@ pip install torch pandas numpy requests
 # Download historical data
 python dataloader.py
 
-# Train the model (requires data.csv)
+# Train the model (requires data/data.csv)
 python train.py
 
 # Evaluate on test set
@@ -67,7 +68,7 @@ python backtest.py
 
 # Backtest an inclusive date range (either bound may be omitted)
 python backtest.py --start-date 2024-01-01 --end-date 2024-01-31
-# Missing candles are downloaded automatically and merged into data.csv
+# Missing candles are downloaded automatically and merged into data/data.csv
 
 # Stream live signals (requires trained model)
 python live.py
@@ -86,7 +87,7 @@ docker compose build
 # Download historical data
 docker compose run --rm trade python dataloader.py
 
-# Train the model (requires data.csv)
+# Train the model (requires data/data.csv)
 docker compose run --rm trade python train.py
 docker compose run --rm trade python train.py --retrain
 
@@ -100,7 +101,7 @@ docker compose run --rm trade python backtest.py
 docker compose run --rm trade python live.py
 ```
 
-The project directory is mounted into the container, so `data.csv` and `model.pt` are written on the host and reused across runs.
+The project directory is mounted into the container, so `data/data.csv` and `data/model.pt` are written on the host and reused across runs.
 
 Without Compose:
 

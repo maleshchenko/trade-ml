@@ -3,7 +3,6 @@
 .gitattributes
 __pycache__
 *.pyc
-data.csv
 model.pt
 __pycache__/
 *.pyo

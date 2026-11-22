@@ -12,6 +12,7 @@ Usage:
 
 import logging
 import pandas as pd
+from config import DATA_CSV
 from trade_model import (
     LSTMModel,
     add_features,
@@ -29,7 +30,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     
     # Load and preprocess data
-    df = pd.read_csv("data.csv")
+    df = pd.read_csv(DATA_CSV)
     df = add_features(df)
     df = create_labels(df)
 

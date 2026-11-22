@@ -14,6 +14,7 @@ Usage:
 import argparse
 import logging
 import pandas as pd
+from config import DATA_CSV
 from dataloader import INTERVAL, SYMBOL, download_date_range, format_to_dataframe
 from trade_model import (
     LSTMModel,
@@ -79,7 +80,7 @@ def main(
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     
     # Load raw data and fetch the requested window when it is missing locally.
-    df = pd.read_csv("data.csv")
+    df = pd.read_csv(DATA_CSV)
     if start_date or end_date:
         timestamps = pd.to_datetime(df["timestamp"], unit="s")
         start = pd.Timestamp(start_date) if start_date else timestamps.min()
@@ -92,7 +93,7 @@ def main(
             downloaded_df = format_to_dataframe(downloaded)
             df = pd.concat([df, downloaded_df], ignore_index=True)
             df = df.drop_duplicates(subset="timestamp").sort_values("timestamp").reset_index(drop=True)
-            df.to_csv("data.csv", index=False)
+            df.to_csv(DATA_CSV, index=False)
 
     # Add features and labels after merging any downloaded candles.
     df = add_features(df)
