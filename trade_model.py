@@ -273,17 +273,15 @@ class LSTMModel(nn.Module):
     Architecture:
     - LSTM layer: processes sequences of technical features
     - Fully connected layer: maps LSTM output to 3 class logits
-
-    forward() returns raw logits, which is what nn.CrossEntropyLoss expects
-    (it applies log-softmax internally). Use predict_proba() at inference
-    time to get a probability distribution over classes.
+    - Softmax layer: converts logits to class probabilities
     """
     def __init__(self, input_size=len(FEATURE_COLS), hidden_size=64):
         super().__init__()
         self.lstm = nn.LSTM(input_size, hidden_size, batch_first=True)
         self.fc = nn.Linear(hidden_size, 3)  # 3 classes: neutral, long, short
+        self.softmax = nn.Softmax(dim=1)
 
-    def forward(self, x):
+    def forward_logits(self, x):
         # LSTM processes the entire sequence
         out, _ = self.lstm(x)
         # Use only the last output of the sequence
@@ -291,9 +289,12 @@ class LSTMModel(nn.Module):
         # Fully connected layer produces raw class logits
         return self.fc(out)
 
+    def forward(self, x):
+        return self.softmax(self.forward_logits(x))
+
     def predict_proba(self, x):
         """Return softmax probabilities (neutral, long, short) for inference."""
-        return torch.softmax(self.forward(x), dim=1)
+        return self(x)
 
 # =====================
 # TRAIN
@@ -320,7 +321,7 @@ def train_model(model, dataloader, class_weights=None):
         total_loss = 0
         for x, y in dataloader:
             optimizer.zero_grad()
-            preds = model(x)
+            preds = model.forward_logits(x)
             loss = criterion(preds, y)
             loss.backward()
             optimizer.step()
@@ -347,7 +348,7 @@ def predict_dataset(model, df):
         # Make predictions for each position in the dataset
         for i in range(SEQ_LEN, len(df)):
             x = torch.tensor(features[i - SEQ_LEN : i], dtype=torch.float32).unsqueeze(0)
-            probs = model.predict_proba(x)[0].detach().numpy()
+            probs = model(x)[0].detach().numpy()
             # Take the class with highest probability
             predictions.append(int(np.argmax(probs)))
 
@@ -530,7 +531,7 @@ def backtest(
                 features[i - SEQ_LEN : i], dtype=torch.float32
             ).unsqueeze(0)
             with torch.no_grad():
-                probs = model.predict_proba(x)[0].detach().cpu().numpy()
+                probs = model(x)[0].detach().cpu().numpy()
             long_prob, short_prob = probs[1], probs[2]
             if long_prob > THRESHOLD and long_prob > short_prob:
                 side = 1
@@ -668,7 +669,7 @@ def stream_live_signals(
             ).unsqueeze(0)
             model.eval()
             with torch.no_grad():
-                probs = model.predict_proba(x)[0].numpy()
+                probs = model(x)[0].numpy()
             signal = decode_signal(probs)
             if sound_enabled and previous_signal is not None and signal != previous_signal:
                 play_signal_change_sound(signal)
