@@ -1,3 +1,4 @@
 data/data.csv
 model.pt
 .DS_Store
+*.pyc
