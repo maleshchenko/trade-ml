@@ -13,6 +13,8 @@ This project combines technical analysis with deep learning to:
 - **Backtest strategies** on historical data to evaluate performance
 - **Generate live trading signals** from real-time market data via Binance API
 
+<img width="600" height="556" alt="trade_ml_lstm_architecture" src="https://github.com/user-attachments/assets/84026215-eac1-48d6-856c-9ca9504aab5a" />
+
 ## Features
 
 - **Technical Feature Engineering**: Computes RSI, ATR, moving averages, volatility, and volume metrics
