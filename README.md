@@ -29,7 +29,7 @@ trade-ml/
 ├── dataloader.py       # Download historical data from Binance API
 ├── trade_model.py      # Core LSTM model and utilities
 ├── train.py            # Train the model
-├── evaluate.py         # Test model performance on validation set
+├── evaluate.py         # Final test-set classification and trading metrics
 ├── backtest.py         # Backtest trading strategy on historical data
 ├── live.py             # Stream live trading signals
 ├── Dockerfile          # Container image
@@ -121,9 +121,9 @@ SEQ_LEN = 30              # Sequence length for LSTM input
 BATCH_SIZE = 64           # Training batch size
 EPOCHS = 10               # Number of training epochs
 LR = 0.001                # Learning rate
-THRESHOLD = 0.65          # Probability threshold for trading signals
-TAKE_PROFIT = 0.01        # 1% take profit target
-STOP_LOSS = 0.005         # 0.5% stop loss
+THRESHOLD = 0.8           # Fallback for checkpoints without a saved threshold
+TAKE_PROFIT = 0.005       # 0.5% take profit target
+STOP_LOSS = 0.003         # 0.3% stop loss
 FEE = 0.0004              # Trading fee per side
 ```
 
@@ -141,11 +141,16 @@ python train.py              # Train if no checkpoint exists
 python train.py --retrain    # Force retrain even if checkpoint exists
 ```
 
+Use `--retrain` for checkpoints created before the chronological split and
+price-relative feature protocol; those older checkpoints are rejected by the
+evaluation and backtest commands.
+
 ### 3. Evaluate Performance
 ```bash
 python evaluate.py
 ```
-Displays precision, recall, F1-score, and confusion matrix on the test set.
+Displays per-class precision, recall, F1-score, confusion matrix, probability
+calibration, and a fee-aware backtest on the untouched test set.
 
 ### 4. Backtest Strategy
 ```bash
@@ -153,11 +158,12 @@ python backtest.py
 # Override the perpetual-futures assumptions
 python backtest.py --leverage 40 --fee-rate 0.0004 --funding-rate 0.0001
 ```
-Simulates isolated-margin perpetual trades. Defaults are 40x leverage, 0.04%
+Simulates isolated-margin perpetual trades. Defaults are 5x leverage, 0.04%
 taker fees per side, a signed 0.01% funding rate every 8 hours, 0.5%
 maintenance margin, and a 0.5% liquidation fee. Positive funding is paid by
 longs and received by shorts. Leverage, fees, funding rate/interval, maintenance
 margin, and liquidation fee can be overridden with command-line options.
+The default 0.5% take-profit and 0.3% stop-loss also define the label outcomes.
 
 The simulator sizes each position to `account balance × leverage`, charges
 entry and exit fees, applies funding at scheduled interval boundaries, and
@@ -166,6 +172,11 @@ multiple exits could occur within one candle, it assumes the adverse outcome
 occurred first. Funding uses the candle close at the first bar crossing each
 funding boundary; use venue-specific funding history and fee tiers for closer
 estimates. These defaults are illustrative, not exchange-specific.
+
+Signals use only completed candles before the entry candle. Both labels and
+the backtest enter at that next candle's open, and the entry candle counts
+toward the label horizon. If a target and stop are both touched in one candle,
+the label and backtest conservatively assume the stop was hit first.
 
 ### 5. Generate Live Signals
 ```bash
@@ -184,9 +195,9 @@ Fetches real-time data and streams trading signals (press Ctrl+C to stop).
 - Log returns
 - Volatility (10-period standard deviation)
 - Volume z-score
-- Moving average difference (10 vs 20-period)
+- Price-relative moving average difference (10 vs 20-period)
 - RSI (14-period)
-- ATR (14-period)
+- Price-relative ATR (14-period)
 - Volume change percentage
 
 **Labels:**
@@ -202,15 +213,39 @@ Data Download → Feature Engineering → Label Creation → Normalization
 Model Training → Evaluate → Backtest → Live Trading
 ```
 
-## Data Split
+## Experimental protocol
 
-- **80%** training data
-- **20%** test/validation data
+- Data is split chronologically into **70% training, 15% validation, and 15%
+  test**. The final boundaries are stored in the model checkpoint so evaluation
+  uses the same split after new candles are appended.
+- Normalization parameters are fit on training rows only and reused unchanged
+  for validation, test, backtest, and live inference.
+- Labels look ahead 10 candles. The last 10 candidate labels before each split
+  boundary are purged so no training or validation label can depend on the
+  following split. The 30 preceding feature rows are retained as context for
+  the first prediction in each later split.
+- Early stopping and checkpoint selection use validation loss. Use the test set
+  only for final reporting; do not choose architectures, thresholds, or
+  hyperparameters based on repeated test runs.
+- Training selects an entry threshold using validation-only, after-fee
+  backtests. Candidates must produce positive net PnL and at least 10 completed
+  trades; if no candidate qualifies, the saved threshold is 1.0 (no entries).
+  This selection rule can still overfit a short validation period and is not
+  evidence of future profitability. Inference and backtests use the threshold
+  saved in the checkpoint; legacy checkpoints without it retain the 0.8 default.
+- Evaluation reports classification and calibration metrics as well as
+  after-fee backtest PnL, profit factor, annualized bar-level Sharpe ratio,
+  maximum drawdown, trade count, average trade duration, and results grouped
+  by volatility terciles. Regime groups are descriptive and their volatility
+  cutoffs are computed from the evaluated window.
+- Trading metrics are simulations, not evidence of live profitability.
+  Sharpe annualization assumes a 365.25-day year and uses the median observed
+  candle interval; slippage is not modeled.
 
 ## Notes
 
 - The model uses class weighting to handle imbalanced label distribution
-- Features are normalized using training set statistics
+- Features are normalized using training-set-only statistics
 - Live signals use the same normalization parameters computed during training
 - Backtesting uses configurable perpetual-futures assumptions and does not model slippage
 - Real trading performance may differ from backtest results

@@ -13,6 +13,7 @@ Usage:
 
 import argparse
 import logging
+import numpy as np
 import pandas as pd
 from config import DATA_CSV
 from dataloader import INTERVAL, SYMBOL, download_date_range, format_to_dataframe
@@ -23,6 +24,7 @@ from trade_model import (
     normalize_features,
     load_checkpoint,
     backtest,
+    prepare_temporal_splits,
     SEQ_LEN,
     DEFAULT_LEVERAGE,
     DEFAULT_FUNDING_RATE,
@@ -30,6 +32,8 @@ from trade_model import (
     DEFAULT_MAINTENANCE_MARGIN_RATE,
     DEFAULT_LIQUIDATION_FEE_RATE,
     FEE,
+    THRESHOLD,
+    PIPELINE_VERSION,
 )
 
 
@@ -41,8 +45,8 @@ def inclusive_end_date(value):
     return timestamp
 
 
-def filter_date_range(df, start_date=None, end_date=None):
-    """Return rows whose timestamps fall within the requested date range."""
+def filter_date_range(df, start_date=None, end_date=None, context_rows=0):
+    """Return a date range with optional preceding rows for model context."""
     if start_date is None and end_date is None:
         return df
 
@@ -59,10 +63,16 @@ def filter_date_range(df, start_date=None, end_date=None):
         raise ValueError("start date must be before or equal to end date")
 
     mask = timestamps.ge(start) & timestamps.le(end)
-    filtered = df.loc[mask].copy()
-    if len(filtered) <= SEQ_LEN:
+    selected_positions = np.flatnonzero(mask.to_numpy())
+    if len(selected_positions) <= SEQ_LEN:
         raise ValueError(f"date range must contain more than {SEQ_LEN} rows for backtesting")
-    return filtered.reset_index(drop=True)
+    if context_rows < 0:
+        raise ValueError("context_rows must be non-negative")
+    first_position = selected_positions[0]
+    start_position = max(0, first_position - context_rows)
+    return df.iloc[start_position : selected_positions[-1] + 1].copy().reset_index(
+        drop=True
+    )
 
 
 def main(
@@ -74,6 +84,7 @@ def main(
     funding_interval_hours=DEFAULT_FUNDING_INTERVAL_HOURS,
     maintenance_margin_rate=DEFAULT_MAINTENANCE_MARGIN_RATE,
     liquidation_fee_rate=DEFAULT_LIQUIDATION_FEE_RATE,
+    threshold=None,
 ):
     """Run backtest on test set."""
     logger = logging.getLogger(__name__)
@@ -95,24 +106,36 @@ def main(
             df = df.drop_duplicates(subset="timestamp").sort_values("timestamp").reset_index(drop=True)
             df.to_csv(DATA_CSV, index=False)
 
-    # Add features and labels after merging any downloaded candles.
-    df = add_features(df)
-    df = create_labels(df)
-
     # Initialize model and load trained weights
     model = LSTMModel()
-    means, stds = load_checkpoint(model)
-
-    # Normalize features using training data statistics
-    df = normalize_features(df, means, stds)
+    means, stds, split_metadata = load_checkpoint(model, return_metadata=True)
+    if split_metadata.get("pipeline_version") != PIPELINE_VERSION:
+        raise RuntimeError(
+            "This checkpoint predates the leakage-safe training protocol; "
+            "retrain it with `python train.py --retrain` before backtesting."
+        )
+    entry_threshold = (
+        float(split_metadata.get("entry_threshold", THRESHOLD))
+        if threshold is None
+        else threshold
+    )
     
     if start_date or end_date:
-        test_df = filter_date_range(df, start_date, end_date)
+        # Date-range backtests keep their explicit requested window.
+        df = add_features(df)
+        df = create_labels(df)
+        df = normalize_features(df, means, stds)
+        test_df = filter_date_range(
+            df, start_date, end_date, context_rows=SEQ_LEN
+        )
         logger.info("Backtesting date range from %s to %s", start_date or "start", end_date or "end")
     else:
-        # Split data: 80% train, 20% test
-        split = int(len(df) * 0.8)
-        test_df = df[split:]
+        _, _, test_df, _, _ = prepare_temporal_splits(
+            df,
+            means=means,
+            stds=stds,
+            split_indices=split_metadata or None,
+        )
 
     # Run backtest on test set
     logger.info("Backtesting loaded model on test data...")
@@ -125,6 +148,7 @@ def main(
         funding_interval_hours=funding_interval_hours,
         maintenance_margin_rate=maintenance_margin_rate,
         liquidation_fee_rate=liquidation_fee_rate,
+        threshold=entry_threshold,
     )
 
 
@@ -155,6 +179,11 @@ if __name__ == "__main__":
         type=float,
         default=DEFAULT_LIQUIDATION_FEE_RATE,
     )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        help="Override the checkpoint's calibrated entry threshold.",
+    )
     args = parser.parse_args()
     main(
         start_date=args.start_date,
@@ -165,4 +194,5 @@ if __name__ == "__main__":
         funding_interval_hours=args.funding_interval_hours,
         maintenance_margin_rate=args.maintenance_margin_rate,
         liquidation_fee_rate=args.liquidation_fee_rate,
+        threshold=args.threshold,
     )

@@ -19,6 +19,21 @@ def test_filter_date_range_is_inclusive():
     assert result["timestamp"].iloc[-1] == pd.Timestamp("2024-01-01 00:50")
 
 
+def test_filter_date_range_can_preserve_preceding_sequence_context():
+    df = pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=100, freq="1min"),
+        "close": range(100),
+    })
+
+    result = filter_date_range(
+        df, "2024-01-01 00:40", "2024-01-01 01:20", context_rows=30
+    )
+
+    assert len(result) == 71
+    assert result["timestamp"].iloc[0] == pd.Timestamp("2024-01-01 00:10")
+    assert result["timestamp"].iloc[30] == pd.Timestamp("2024-01-01 00:40")
+
+
 def test_filter_date_range_supports_unix_seconds_and_open_ended_bounds():
     df = pd.DataFrame({
         "timestamp": [1704067200 + index * 60 for index in range(80)],

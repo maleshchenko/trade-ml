@@ -2,7 +2,7 @@
 
 This script:
 1. Loads the trained model and normalization parameters
-2. Generates predictions on the test set (20% of data)
+2. Generates predictions on the test set (15% of data)
 3. Computes classification metrics (precision, recall, F1-score)
 4. Displays confusion matrix and per-class performance
 
@@ -15,12 +15,15 @@ import pandas as pd
 from config import DATA_CSV
 from trade_model import (
     LSTMModel,
-    add_features,
-    create_labels,
-    normalize_features,
+    prepare_temporal_splits,
     load_checkpoint,
     predict_dataset,
     classification_report,
+    expected_calibration_error,
+    multiclass_brier_score,
+    backtest,
+    THRESHOLD,
+    PIPELINE_VERSION,
 )
 
 
@@ -29,24 +32,26 @@ def main():
     logger = logging.getLogger(__name__)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     
-    # Load and preprocess data
-    df = pd.read_csv(DATA_CSV)
-    df = add_features(df)
-    df = create_labels(df)
-
     # Initialize model and load trained weights
     model = LSTMModel()
-    means, stds = load_checkpoint(model)
-
-    # Normalize features using training data statistics
-    df = normalize_features(df, means, stds)
-    
-    # Split data: 80% train, 20% test
-    split = int(len(df) * 0.8)
-    test_df = df[split:]
+    means, stds, split_metadata = load_checkpoint(model, return_metadata=True)
+    if split_metadata.get("pipeline_version") != PIPELINE_VERSION:
+        raise RuntimeError(
+            "This checkpoint predates the leakage-safe training protocol; "
+            "retrain it with `python train.py --retrain` before evaluation."
+        )
+    df = pd.read_csv(DATA_CSV)
+    _, _, test_df, _, _ = prepare_temporal_splits(
+        df,
+        means=means,
+        stds=stds,
+        split_indices=split_metadata or None,
+    )
 
     # Generate predictions and get true labels
-    y_true, y_pred = predict_dataset(model, test_df)
+    y_true, y_pred, probabilities = predict_dataset(
+        model, test_df, return_probabilities=True
+    )
     
     # Compute classification metrics
     cm, report = classification_report(y_true, y_pred)
@@ -61,6 +66,34 @@ def main():
     # Log confusion matrix
     logger.info("\nConfusion matrix (rows=true, cols=predicted):")
     logger.info(cm)
+    logger.info(
+        "Calibration: top-label ECE=%.4f, multiclass Brier score=%.4f",
+        expected_calibration_error(y_true, probabilities),
+        multiclass_brier_score(y_true, probabilities),
+    )
+
+    entry_threshold = float(split_metadata.get("entry_threshold", THRESHOLD))
+    logger.info("Using checkpoint entry threshold %.3f", entry_threshold)
+    trading_metrics = backtest(model, test_df, threshold=entry_threshold)
+    logger.info(
+        "Test backtest: net PnL=%.2f, profit factor=%s, Sharpe=%.3f, "
+        "max drawdown=%.2f%%, trades=%d, average duration=%.1f seconds",
+        trading_metrics["net_pnl"],
+        trading_metrics["profit_factor"],
+        trading_metrics["sharpe_ratio"],
+        trading_metrics["max_drawdown"] * 100,
+        trading_metrics["trades"],
+        trading_metrics["average_trade_duration_seconds"],
+    )
+    for regime, metrics in trading_metrics["regime_performance"].items():
+        logger.info(
+            "%s: trades=%d, net PnL=%.2f, win rate=%.3f, profit factor=%s",
+            regime,
+            metrics["trades"],
+            metrics["net_pnl"],
+            metrics["win_rate"],
+            metrics["profit_factor"],
+        )
 
 
 if __name__ == "__main__":

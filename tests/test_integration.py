@@ -20,6 +20,7 @@ from trade_model import (
     create_labels,
     normalize_features,
     compute_normalization_params,
+    prepare_temporal_splits,
     compute_class_weights,
     classification_report,
     BATCH_SIZE,
@@ -64,27 +65,29 @@ class TestEndToEndPipeline:
 
     def test_train_and_predict(self, trending_data):
         """Test training a model and making predictions."""
-        # Prepare data
-        df = add_features(trending_data)
-        df = create_labels(df)
-        means, stds = compute_normalization_params(df)
-        df = normalize_features(df, means, stds)
-        
-        # Split data
-        split = int(len(df) * 0.8)
-        train_df = df[:split]
-        test_df = df[split:]
+        train_df, validation_df, test_df, _, _ = prepare_temporal_splits(
+            trending_data
+        )
         
         # Create dataset and dataloader
         dataset = TradingDataset(train_df)
         dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+        validation_loader = DataLoader(
+            TradingDataset(validation_df), batch_size=BATCH_SIZE, shuffle=False
+        )
         
         # Initialize model
         model = LSTMModel()
         
         # Train for 1 epoch
         class_weights = compute_class_weights(train_df["label"].values)
-        train_model(model, dataloader, class_weights=class_weights)
+        history = train_model(
+            model,
+            dataloader,
+            class_weights=class_weights,
+            validation_dataloader=validation_loader,
+        )
+        assert any(metrics.get("selected") for metrics in history)
         
         # Make predictions on test set
         y_true, y_pred = predict_dataset(model, test_df)
@@ -100,21 +103,23 @@ class TestEndToEndPipeline:
             temp_dir = tempfile.mkdtemp()
         
         try:
-            # Prepare data
-            df = add_features(trending_data)
-            df = create_labels(df)
-            means, stds = compute_normalization_params(df)
-            df = normalize_features(df, means, stds)
-            
-            # Train model
-            split = int(len(df) * 0.8)
-            train_df = df[:split]
+            train_df, validation_df, _, means, stds = prepare_temporal_splits(
+                trending_data
+            )
             dataset = TradingDataset(train_df)
             dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+            validation_loader = DataLoader(
+                TradingDataset(validation_df), batch_size=BATCH_SIZE, shuffle=False
+            )
             
             model1 = LSTMModel()
             class_weights = compute_class_weights(train_df["label"].values)
-            train_model(model1, dataloader, class_weights=class_weights)
+            train_model(
+                model1,
+                dataloader,
+                class_weights=class_weights,
+                validation_dataloader=validation_loader,
+            )
             
             # Save checkpoint
             checkpoint_path = os.path.join(temp_dir, "test_checkpoint.pt")
@@ -144,22 +149,24 @@ class TestEndToEndPipeline:
     def test_evaluation_metrics(self, trending_data):
         """Test that evaluation metrics are computed correctly."""
         # Prepare data
-        df = add_features(trending_data)
-        df = create_labels(df)
-        means, stds = compute_normalization_params(df)
-        df = normalize_features(df, means, stds)
-        
-        # Train model
-        split = int(len(df) * 0.8)
-        train_df = df[:split]
-        test_df = df[split:]
+        train_df, validation_df, test_df, _, _ = prepare_temporal_splits(
+            trending_data
+        )
         
         dataset = TradingDataset(train_df)
         dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+        validation_loader = DataLoader(
+            TradingDataset(validation_df), batch_size=BATCH_SIZE, shuffle=False
+        )
         
         model = LSTMModel()
         class_weights = compute_class_weights(train_df["label"].values)
-        train_model(model, dataloader, class_weights=class_weights)
+        train_model(
+            model,
+            dataloader,
+            class_weights=class_weights,
+            validation_dataloader=validation_loader,
+        )
         
         # Get predictions and compute metrics
         y_true, y_pred = predict_dataset(model, test_df)

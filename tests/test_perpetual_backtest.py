@@ -58,11 +58,44 @@ def test_backtest_sizes_position_by_leverage_and_charges_fees(monkeypatch):
         funding_rate=0,
         maintenance_margin_rate=0.005,
         liquidation_fee_rate=0,
+        threshold=0.85,
     )
 
     assert result["trades"] == 1
     assert result["final_balance"] == pytest.approx(1015.98)
     assert result["total_return"] == pytest.approx(0.01598)
+    assert result["net_pnl"] == pytest.approx(15.98)
+    assert result["profit_factor"] > 0
+    assert np.isfinite(result["sharpe_ratio"])
+    assert 0 <= result["max_drawdown"] <= 1
+    assert result["average_trade_duration_seconds"] == pytest.approx(60)
+    assert result["regime_performance"]["low_volatility"]["trades"] == 1
+
+
+def test_backtest_enters_at_next_candle_open(monkeypatch):
+    monkeypatch.setattr(trade_model, "SEQ_LEN", 1)
+    monkeypatch.setattr(trade_model, "TAKE_PROFIT", 0.01)
+    monkeypatch.setattr(trade_model, "STOP_LOSS", 0.5)
+    df = _data(
+        np.arange(4) * 60,
+        opens=[100, 100, 105, 105],
+        highs=[100, 105, 105, 105],
+        lows=[100, 100, 104, 104],
+        closes=[100, 105, 105, 105],
+    )
+
+    result = trade_model.backtest(
+        _long_once(),
+        df,
+        leverage=2,
+        fee_rate=0.001,
+        funding_rate=0,
+        maintenance_margin_rate=0.005,
+        liquidation_fee_rate=0,
+    )
+
+    assert result["final_balance"] == pytest.approx(1015.98)
+    assert result["average_trade_duration_seconds"] == 0
 
 
 def test_backtest_charges_funding_at_interval_boundary(monkeypatch):

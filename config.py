@@ -12,4 +12,4 @@ SYMBOL = os.environ.get("SYMBOL", "BTCUSDT")
 INTERVAL = os.environ.get("INTERVAL", "1m")
 
 # How many 1-min candles to download for training
-TOTAL_POINTS = int(os.environ.get("TOTAL_POINTS", 10_000))
+TOTAL_POINTS = int(os.environ.get("TOTAL_POINTS", 525_600))

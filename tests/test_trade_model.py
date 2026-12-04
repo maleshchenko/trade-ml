@@ -14,6 +14,7 @@ from trade_model import (
     add_features,
     normalize_features,
     compute_normalization_params,
+    prepare_temporal_splits,
     create_labels,
     TradingDataset,
     LSTMModel,
@@ -23,6 +24,9 @@ from trade_model import (
     load_checkpoint,
     FEATURE_COLS,
     SEQ_LEN,
+    expected_calibration_error,
+    multiclass_brier_score,
+    calibrate_entry_threshold,
 )
 
 
@@ -81,6 +85,19 @@ class TestFeatureEngineering:
         assert (df_with_features["return"].abs() < 1).all()  # Log returns shouldn't be huge
         assert (df_with_features["rsi"] >= 0).all()
         assert (df_with_features["rsi"] <= 100).all()
+
+    def test_price_features_are_relative(self, sample_df):
+        features = add_features(sample_df)
+        assert np.allclose(
+            features["ma_diff"],
+            (features["ma10"] - features["ma20"]) / features["close"],
+        )
+        valid_rows = sample_df.index[sample_df["timestamp"].isin(features["timestamp"])]
+        expected_atr = (
+            compute_atr(sample_df).iloc[valid_rows].to_numpy()
+            / sample_df["close"].iloc[valid_rows].to_numpy()
+        )
+        assert np.allclose(features["atr"], expected_atr)
 
     def test_normalize_features(self, sample_df):
         """Test feature normalization to zero mean and unit variance."""
@@ -158,6 +175,75 @@ class TestLabeling:
         # This is a probabilistic test, but with random data it should usually differ
         assert "label" in df_h10.columns
         assert "label" in df_h20.columns
+
+    def test_create_labels_use_next_candle_open_as_entry(self):
+        data = pd.DataFrame(
+            {
+                "open": [100.0] + [100.0] * 10,
+                "high": [105.0] + [100.5] * 10,
+                "low": [99.0] + [99.5] * 10,
+                "close": [104.0] + [100.0] * 10,
+            }
+        )
+
+        labeled = create_labels(data, horizon=10, target=0.04, stop=0.02)
+
+        assert labeled["label"].iloc[0] == 1
+
+    def test_temporal_splits_purge_labels_and_keep_sequence_context(
+        self, sample_df
+    ):
+        train_df, validation_df, test_df, _, _ = prepare_temporal_splits(sample_df)
+        train_boundary = validation_df.index[SEQ_LEN]
+        validation_boundary = test_df.index[SEQ_LEN]
+
+        assert train_boundary - train_df.index[-1] - 1 == trade_model.LABEL_HORIZON
+        assert (
+            validation_boundary - validation_df.index[-1] - 1
+            == trade_model.LABEL_HORIZON
+        )
+        assert validation_df.index[0] == train_boundary - SEQ_LEN
+        assert test_df.index[0] == validation_boundary - SEQ_LEN
+
+    def test_temporal_normalization_ignores_future_distribution(self, sample_df):
+        changed_future = sample_df.copy()
+        future_start = len(changed_future) * 3 // 4
+        changed_future.loc[future_start:, "volume"] *= 100
+        changed_future.loc[future_start:, ["open", "high", "low", "close"]] *= 3
+
+        _, _, _, means, stds = prepare_temporal_splits(sample_df)
+        _, _, _, future_means, future_stds = prepare_temporal_splits(changed_future)
+
+        assert means == future_means
+        assert stds == future_stds
+
+    def test_saved_split_boundaries_remain_stable_when_data_is_appended(
+        self, sample_df
+    ):
+        _, validation_df, test_df, _, _ = prepare_temporal_splits(sample_df)
+        metadata = {
+            "train_boundary": int(validation_df.index[SEQ_LEN]),
+            "validation_boundary": int(test_df.index[SEQ_LEN]),
+            "horizon": trade_model.LABEL_HORIZON,
+        }
+        appended = pd.concat(
+            [sample_df, sample_df.iloc[-20:].assign(
+                timestamp=pd.date_range(
+                    sample_df["timestamp"].iloc[-1] + pd.Timedelta(minutes=1),
+                    periods=20,
+                    freq="1min",
+                )
+            )],
+            ignore_index=True,
+        )
+
+        _, appended_validation, appended_test, _, _ = prepare_temporal_splits(
+            appended, split_indices=metadata
+        )
+
+        assert appended_validation.index[SEQ_LEN] == metadata["train_boundary"]
+        assert appended_test.index[SEQ_LEN] == metadata["validation_boundary"]
+        assert len(appended_test) > len(test_df)
 
 
 class TestDataset:
@@ -305,6 +391,24 @@ class TestCheckpoint:
         assert loaded_means == means
         assert loaded_stds == stds
 
+    def test_load_checkpoint_returns_split_metadata(self, temp_dir):
+        model = LSTMModel()
+        metadata = {"train_boundary": 100, "validation_boundary": 150}
+        checkpoint_path = os.path.join(temp_dir, "test_model.pt")
+        save_checkpoint(
+            model,
+            {col: 0.0 for col in FEATURE_COLS},
+            {col: 1.0 for col in FEATURE_COLS},
+            checkpoint_path,
+            metadata=metadata,
+        )
+
+        _, _, loaded_metadata = load_checkpoint(
+            LSTMModel(), checkpoint_path, return_metadata=True
+        )
+
+        assert loaded_metadata == metadata
+
     def test_checkpoint_missing_file(self, temp_dir):
         """Test that loading missing checkpoint raises error."""
         model = LSTMModel()
@@ -343,6 +447,76 @@ class TestUtilities:
             assert col in means
             assert col in stds
             assert stds[col] > 0
+
+    def test_probability_calibration_metrics(self):
+        y_true = np.array([0, 1, 2])
+        probabilities = np.eye(3)
+
+        assert expected_calibration_error(y_true, probabilities) == 0
+        assert multiclass_brier_score(y_true, probabilities) == 0
+
+    def test_threshold_calibration_requires_trade_count_and_positive_pnl(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            trade_model,
+            "predict_dataset",
+            lambda *args, **kwargs: (
+                np.array([]),
+                np.array([]),
+                np.zeros((0, 3)),
+            ),
+        )
+        backtest_results = {
+            0.4: {"trades": 20, "net_pnl": -5, "profit_factor": 0.9, "max_drawdown": 0.2},
+            0.5: {"trades": 9, "net_pnl": 50, "profit_factor": 2, "max_drawdown": 0.1},
+            0.6: {"trades": 12, "net_pnl": 20, "profit_factor": 1.5, "max_drawdown": 0.1},
+        }
+        monkeypatch.setattr(
+            trade_model,
+            "backtest",
+            lambda _model, _df, threshold, probabilities, fee_rate: backtest_results[
+                threshold
+            ],
+        )
+
+        selected = calibrate_entry_threshold(
+            object(), pd.DataFrame(), thresholds=(0.4, 0.5, 0.6), min_trades=10
+        )
+
+        assert selected["threshold"] == 0.6
+        assert selected["trades"] == 12
+        assert selected["net_pnl"] == 20
+
+    def test_threshold_calibration_disables_entries_without_eligible_candidate(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            trade_model,
+            "predict_dataset",
+            lambda *args, **kwargs: (
+                np.array([]),
+                np.array([]),
+                np.zeros((0, 3)),
+            ),
+        )
+        monkeypatch.setattr(
+            trade_model,
+            "backtest",
+            lambda *_args, **_kwargs: {
+                "trades": 2,
+                "net_pnl": 5,
+                "profit_factor": 2,
+                "max_drawdown": 0.01,
+            },
+        )
+
+        selected = calibrate_entry_threshold(
+            object(), pd.DataFrame(), thresholds=(0.5,), min_trades=10
+        )
+
+        assert selected["threshold"] == 1.0
+        assert selected["trades"] == 0
 
 
 class TestFeatureEdgeCases:

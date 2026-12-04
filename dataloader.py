@@ -89,7 +89,7 @@ def download_date_range(symbol, interval, start_date, end_date):
     return all_data
 
 
-def download_historical(symbol, interval, total_points=5000):
+def download_historical(symbol, interval, total_points=525600):
     """Download historical data by making multiple API requests.
     
     Handles pagination to fetch large amounts of data while respecting rate limits.

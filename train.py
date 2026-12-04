@@ -21,14 +21,15 @@ from trade_model import (
     BATCH_SIZE,
     TradingDataset,
     LSTMModel,
-    add_features,
-    create_labels,
-    compute_normalization_params,
-    normalize_features,
+    prepare_temporal_splits,
     train_model,
+    calibrate_entry_threshold,
     save_checkpoint,
     compute_class_weights,
     MODEL_PATH,
+    SEQ_LEN,
+    LABEL_HORIZON,
+    PIPELINE_VERSION,
 )
 from config import DATA_CSV
 
@@ -45,21 +46,7 @@ def main(retrain: bool = False):
     # Load raw historical data
     df = pd.read_csv(DATA_CSV)
 
-    # Add technical indicators and features
-    df = add_features(df)
-    
-    # Create training labels based on future price movements
-    df = create_labels(df)
-    
-    # Compute normalization parameters (mean and std) from data
-    means, stds = compute_normalization_params(df)
-    
-    # Normalize features to zero mean and unit variance
-    df = normalize_features(df, means, stds)
-
-    # Split data: 80% train, 20% test
-    split = int(len(df) * 0.8)
-    train_df = df[:split]
+    train_df, validation_df, test_df, means, stds = prepare_temporal_splits(df)
 
     # Initialize model
     model = LSTMModel()
@@ -73,15 +60,48 @@ def main(retrain: bool = False):
     # Create dataset and data loader for training
     train_dataset = TradingDataset(train_df)
     train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+    validation_dataset = TradingDataset(validation_df)
+    validation_loader = DataLoader(
+        validation_dataset, batch_size=BATCH_SIZE, shuffle=False
+    )
     
     # Compute class weights to handle imbalanced labels
     class_weights = compute_class_weights(train_df["label"].values)
 
     # Train the model
-    train_model(model, train_loader, class_weights=class_weights)
+    history = train_model(
+        model,
+        train_loader,
+        class_weights=class_weights,
+        validation_dataloader=validation_loader,
+    )
+
+    calibration = calibrate_entry_threshold(model, validation_df)
+    logger.info(
+        "Validation entry threshold %.3f selected from %d trades "
+        "(net PnL=%.2f, profit factor=%s)",
+        calibration["threshold"],
+        calibration["trades"],
+        calibration["net_pnl"],
+        calibration["profit_factor"],
+    )
     
     # Save trained model and normalization parameters
-    save_checkpoint(model, means, stds)
+    split_metadata = {
+        "train_boundary": int(validation_df.index[SEQ_LEN]),
+        "validation_boundary": int(test_df.index[SEQ_LEN]),
+        "horizon": LABEL_HORIZON,
+        "pipeline_version": PIPELINE_VERSION,
+        "best_epoch": next(
+            (index + 1 for index, metrics in enumerate(history) if metrics.get("selected")),
+            len(history),
+        ),
+        "entry_threshold": calibration["threshold"],
+        "threshold_calibration": {
+            key: value for key, value in calibration.items() if key != "threshold"
+        },
+    }
+    save_checkpoint(model, means, stds, metadata=split_metadata)
 
 
 if __name__ == "__main__":
